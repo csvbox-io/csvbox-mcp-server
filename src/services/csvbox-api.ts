@@ -1,6 +1,7 @@
 import axios, { AxiosInstance, isAxiosError } from "axios";
 
 import { VERSION } from "../version.js";
+import { currentBearerToken } from "./auth-context.js";
 
 /**
  * CSVBox REST API client.
@@ -55,17 +56,31 @@ function getCredentials(): { key: string; secret: string } {
   return { key, secret };
 }
 
-/** Build an Axios instance with auth headers attached from current env. */
-function buildClient(): AxiosInstance {
+/**
+ * Credentials for this call: the caller's OAuth token when running under the hosted HTTP
+ * server (see auth-context.ts), otherwise the API key/secret from the environment (stdio).
+ * A bearer token never falls back to env credentials, so a hosted request can only ever act
+ * as the user who authenticated it.
+ */
+function authHeaders(): Record<string, string> {
+  const bearer = currentBearerToken();
+  if (bearer) {
+    return { Authorization: `Bearer ${bearer}` };
+  }
   const { key, secret } = getCredentials();
+  return { [API_KEY_HEADER]: key, [API_SECRET_HEADER]: secret };
+}
+
+/** Build an Axios instance with auth headers attached. */
+function buildClient(): AxiosInstance {
+  const auth = authHeaders();
   return axios.create({
     baseURL: process.env.CSVBOX_API_BASE_URL || DEFAULT_BASE_URL,
     timeout: 30_000,
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
-      [API_KEY_HEADER]: key,
-      [API_SECRET_HEADER]: secret,
+      ...auth,
       [CLIENT_HEADER]: CLIENT_ID,
       [CLIENT_VERSION_HEADER]: VERSION,
     },

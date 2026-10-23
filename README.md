@@ -122,6 +122,36 @@ Only `cdn.jsdelivr.net`, `unpkg.com`, and `cdnjs.cloudflare.com` are allowed; ht
 
 See `docs/sheet-functions-example.json` for a full payload.
 
+## Remote server (recommended)
+
+Connect with your CSVbox login: no API key, secret, Node.js or config file.
+
+```bash
+claude mcp add --transport http csvbox https://mcp.csvbox.io/mcp
+```
+
+Your client opens a browser, you sign in to CSVbox and approve, and it is connected. Works the same from Cursor, VS Code and claude.ai (custom connector). Only roles that can see the account's API keys (superadmin, admin, tech) can approve a connection. Disconnect any client from your CSVbox account at any time.
+
+The key-based stdio install below keeps working unchanged; use it as the **advanced** option, for example in CI or air-gapped setups.
+
+### Self-hosting the remote server
+
+`csvbox-mcp-http` serves the same tools and prompts over stateless Streamable HTTP. It holds no CSVbox credentials: it forwards each caller's OAuth access token to the CSVbox API, which validates it.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MCP_PUBLIC_URL` | `https://mcp.csvbox.io/mcp` | Public URL of the endpoint (the OAuth `resource`) |
+| `CSVBOX_AUTH_SERVER` | `https://app.csvbox.io` | CSVbox OAuth issuer advertised in `/.well-known/oauth-protected-resource` |
+| `CSVBOX_API_BASE_URL` | `https://api.csvbox.io` | CSVbox API used for the token check and tool calls |
+| `MCP_ALLOWED_ORIGINS` | none | Comma-separated browser origins allowed to call it (requests with no `Origin` are always accepted) |
+| `PORT` | `3000` | Listen port |
+
+```bash
+npm run build && npm run start:http   # health check: GET /healthz
+```
+
+`CSVBOX_API_KEY` / `CSVBOX_API_SECRET` are never read in this mode. The prompt-to-sheet tools call an LLM only if `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is set on the server; leave them unset to have those tools point clients at the MCP prompts instead.
+
 ## Installation
 
 ```bash

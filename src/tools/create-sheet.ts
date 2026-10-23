@@ -14,10 +14,26 @@ export function registerCreateSheet(server: McpServer): void {
     {
       title: "Create CSVBox Sheet",
       description:
-        "Create a new CSVBox sheet via POST /1.1/sheet. Input: { sheet }. Returns the API response.",
+        "Create a new CSVBox sheet via POST /1.1/sheet. Input: { sheet }. Returns the API response. The sheet needs a `title` and its columns go in `sheet_columns` (NOT `columns`), e.g. { title: \"Contacts\", sheet_columns: [{ column_name: \"email\", display_label: \"Email\", position: 1 }] }. Run validate_schema first.",
       inputSchema: inputShape,
     },
     async ({ sheet }) => {
+      // The API ignores unknown keys, so a misnamed `columns` would create an empty sheet silently.
+      if ("columns" in sheet && !("sheet_columns" in sheet)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                { ok: false, error: "Use `sheet_columns` for the columns, not `columns`. Nothing was created." },
+                null,
+                2
+              ),
+            },
+          ],
+          isError: true,
+        };
+      }
       try {
         const result = await createSheet(sheet);
         return {
