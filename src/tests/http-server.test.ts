@@ -23,12 +23,13 @@ interface Seen {
   headers: http.IncomingHttpHeaders;
 }
 
-/** Stand-in for api.csvbox.io: records every request; rejects the token "bad" on the check endpoint. */
+/** Stand-in for api.csvbox.io: records every request; rejects revoked tokens ("bad" by default) on the check endpoint. */
 async function startFakeApi() {
   const seen: Seen[] = [];
+  const revoked = new Set<string>(["bad"]);
   const server = http.createServer((req, res) => {
     seen.push({ method: req.method, url: req.url, headers: req.headers });
-    const bad = req.headers.authorization === "Bearer bad";
+    const bad = revoked.has((req.headers.authorization ?? "").replace(/^Bearer /, ""));
     if (req.url === "/1.1/mcp/me") {
       res.writeHead(bad ? 401 : 200, { "Content-Type": "application/json" });
       return void res.end(JSON.stringify({ authenticated: !bad }));
@@ -41,7 +42,7 @@ async function startFakeApi() {
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  return { seen, url, close: () => new Promise<void>((r) => server.close(() => r())) };
+  return { seen, revoked, url, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
 
 async function startMcp(apiBaseUrl: string, extra: Record<string, unknown> = {}) {
@@ -132,6 +133,30 @@ test("a token the CSVBox API rejects gets 401 invalid_token on connect", async (
 
   assert.equal(res.status, 401);
   assert.match(res.headers.get("www-authenticate") ?? "", /error="invalid_token"/);
+});
+
+test("a connection revoked mid-session gets 401 on the next tool call, without a new initialize", async (t) => {
+  const api = await startFakeApi();
+  const mcp = await startMcp(api.url);
+  t.after(async () => { await mcp.close(); await api.close(); });
+
+  await withCleanEnv({ CSVBOX_API_BASE_URL: api.url }, async () => {
+    const auth = { Authorization: "Bearer tok-R" };
+    assert.equal((await post(`${mcp.url}/mcp`, auth, INITIALIZE)).status, 200);
+
+    api.revoked.add("tok-R"); // user clicks "Disconnect" on the CSVBox side
+
+    const res = await post(`${mcp.url}/mcp`, auth, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "patch_sheet", arguments: { sheet_license_key: "lic-R", changes: { title: "x" } } },
+    });
+    assert.equal(res.status, 401);
+    assert.match(res.headers.get("www-authenticate") ?? "", /error="invalid_token"/);
+  });
+
+  assert.equal(api.seen.find((r) => r.url === "/1.1/sheet/lic-R"), undefined, "the tool never ran");
 });
 
 test("CSVBox API unreachable during the token check: 503, not a false 401", async (t) => {

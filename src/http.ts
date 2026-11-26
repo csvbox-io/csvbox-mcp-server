@@ -10,9 +10,10 @@ import { runWithAuth } from "./services/auth-context.js";
  * Stateless by design: every POST gets a fresh McpServer + transport, so there is no session
  * to pin to an instance and it scales horizontally. The server never sees a CSVBox API key or
  * secret. It forwards the caller's OAuth access token to the CSVBox API, which is the only
- * thing that validates it (signature, expiry, revocation, "is this connection still active").
- * The one local check is "is there a Bearer token at all", so unauthenticated clients get the
- * 401 + WWW-Authenticate that starts the OAuth flow (MCP authorization spec, RFC 9728).
+ * thing that decides whether it is valid (signature, expiry, revocation, "is this connection
+ * still active"). Every POST asks the API (/1.1/mcp/me) before doing anything, so a missing,
+ * expired or revoked token gets the 401 + WWW-Authenticate that (re)starts the OAuth flow
+ * (MCP authorization spec, RFC 9728) on whichever request it arrives with, not only on connect.
  */
 
 export interface HttpServerOptions {
@@ -66,13 +67,6 @@ async function readBody(req: http.IncomingMessage, limit: number): Promise<unkno
     chunks.push(buf);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
-function isInitialize(body: unknown): boolean {
-  const messages = Array.isArray(body) ? body : [body];
-  return messages.some(
-    (m) => typeof m === "object" && m !== null && (m as Json).method === "initialize"
-  );
 }
 
 export function bearerFrom(header: string | undefined): string | null {
@@ -157,23 +151,22 @@ export function createHttpServer(options: HttpServerOptions): http.Server {
       return rpcError(res, 400, -32700, "Parse error.");
     }
 
-    // Reject a bad token with an HTTP 401 when the client connects, so it re-runs OAuth
-    // instead of discovering the problem as a tool error later.
-    if (isInitialize(body)) {
-      let valid: boolean;
-      try {
-        valid = await validateToken(token);
-      } catch {
-        return rpcError(res, 503, -32000, "Could not verify credentials. Try again shortly.");
-      }
-      if (!valid) {
-        return sendJson(
-          res,
-          401,
-          { error: "invalid_token", error_description: "Token is invalid, expired or disconnected." },
-          { "WWW-Authenticate": challenge(true) }
-        );
-      }
+    // Check the token on every request, not just initialize: the server is stateless and a
+    // connection can be revoked mid-session (Connect AI "Disconnect"). The MCP auth spec requires
+    // an HTTP 401 for an invalid token, so clients re-run OAuth instead of seeing a tool error.
+    let valid: boolean;
+    try {
+      valid = await validateToken(token);
+    } catch {
+      return rpcError(res, 503, -32000, "Could not verify credentials. Try again shortly.");
+    }
+    if (!valid) {
+      return sendJson(
+        res,
+        401,
+        { error: "invalid_token", error_description: "Token is invalid, expired or disconnected." },
+        { "WWW-Authenticate": challenge(true) }
+      );
     }
 
     const server = createServer();
