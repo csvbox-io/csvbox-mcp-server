@@ -6,12 +6,12 @@
     "url": "https://github.com/csvbox-io/csvbox-mcp-server",
     "source": "github"
   },
-  "version": "1.0.1",
+  "version": "1.1.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@csvbox/mcp-server",
-      "version": "1.0.1",
+      "version": "1.1.0",
       "transport": {
         "type": "stdio"
       },
@@ -28,6 +28,13 @@
           "description": "CSVBox API secret",
           "isRequired": true,
           "isSecret": true,
+          "format": "string"
+        },
+        {
+          "name": "CSVBOX_API_BASE_URL",
+          "description": "Override the CSVBox API base URL (defaults to https://api.csvbox.io). Your API key and secret are sent to whatever host you name here, so pair a non-production host with non-production credentials.",
+          "isRequired": false,
+          "isSecret": false,
           "format": "string"
         },
         {

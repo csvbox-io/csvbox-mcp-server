@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { submitFile } from "../services/csvbox-api.js";
+import { errorResult } from "./support/tool-result.js";
 
 const optionsShape = z
   .object({
@@ -48,18 +49,6 @@ const inputShape = {
     .optional()
     .describe("Dynamic column definitions with validators."),
 };
-
-function errorResult(message: string) {
-  return {
-    content: [
-      {
-        type: "text" as const,
-        text: JSON.stringify({ ok: false, error: message }, null, 2),
-      },
-    ],
-    isError: true,
-  };
-}
 
 export function registerSubmitFile(server: McpServer): void {
   server.registerTool(

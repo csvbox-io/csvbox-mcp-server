@@ -16,15 +16,45 @@ Runs over **stdio**, so it works the same way in every client.
 | `generate_import_code` | Integration code (vanilla-js/react/vue/angular) | none |
 | `generate_sheet_functions` | NL prompt → virtual columns / validation functions / data transforms (via LLM) | none (calls LLM) |
 | `validate_schema` | Local schema validation | none |
+| `submit_file` | Submit a file for import, by public URL or direct upload | `POST /1.1/file` |
+| `list_imports` | List imports | `GET /1.1/import` |
+| `get_import` | Fetch a single import's status, row counts, sheet/parent metadata, and the URL of its stored raw file (`raw_file_url` — `null` once retention has purged it, meaning the import can no longer be retried or recovered) | `GET /1.1/import/{slug}` |
+| `list_import_chunks` | List a split import's chunks | `GET /1.1/import/{slug}/chunks` |
+| `list_import_errors` | List an import's row-level errors | `GET /1.1/import/{slug}/errors` |
+| `retry_import` | Re-run a failed or partial import | `POST /1.1/import/{slug}/retry` |
+| `cancel_import` | Mark a non-terminal import cancelled | `POST /1.1/import/{slug}/cancel` |
+| `get_account_usage` | Fetch account usage | `GET /1.1/account/usage` |
 
-> CSVBox currently has **no GET or LIST endpoints**, so there are intentionally no `get_sheet` / `list_sheet` tools.
+> CSVBox's **sheet** resource has no GET or LIST endpoints, so there are intentionally no `get_sheet` / `list_sheet` tools. The **import** resource does — see `list_imports`, `get_import`, `list_import_chunks`, and `list_import_errors` above.
 
-It also exposes two **MCP prompts**:
+> `retry_import` and `cancel_import` are **mutating**. The API reference spells their path parameter `importer_license_key`; that is the same import slug the GET endpoints take.
+>
+> Both require `confirm: true` — the API answers `422` and changes nothing without it, and neither tool defaults it, so the caller has to state the intent. Both also accept `dry_run: true`, which returns the import as it would look afterwards (with `dry_run: true` on the payload) and mutates nothing; `confirm` is still required alongside it.
+>
+> Each endpoint additionally enforces which imports qualify, so a `422` here is usually the state check rather than a bad request:
+>
+> | | Qualifies when | Refused when |
+> | --- | --- | --- |
+> | `retry_import` | status is `failed` or `partial`, and its raw file is still stored — **any origin, embed widget included** | its raw file is no longer stored (`raw_file_url` is `null`), or the import's sheet can no longer be resolved |
+> | `cancel_import` | status is `ongoing` | it is one chunk of a split import — cancel the parent, whose slug the error names |
+>
+> A retry starts a fresh attempt from the stored file and can create duplicate records at a destination that is not itself idempotent. A cancel only changes the reported status: it does **not** interrupt processing that may still be running, and does not roll back rows already delivered. Call `get_import` first to read the current status.
+>
+> **A widget-sourced import is retryable.** It did not used to be — the in-place relaunch needs a stored `retry_payload` the widget ingest path never writes — but the backend now reconstructs that payload from the import and its sheet, so the only precondition left is the stored raw file. `raw_file_url` on `get_import` is therefore the eligibility check: non-null means there is something to relaunch from, `null` means retention (31 days from `created_at`) has purged the file and **neither** an in-place retry nor a re-submission is possible.
+>
+> Re-submitting the stored file as a **new** import is still available and is a different outcome, not a fallback: call `get_import`, take its `raw_file_url`, pass that as `submit_file`'s `public_file_url`. Choose it when the failed import's own status and history must stay intact, or when a corrected file is going in its place — it leaves two import rows where a retry leaves one, and the duplicate-record caution above applies to both. The `recover_widget_import` prompt walks that path.
+>
+> Both accept an optional `idempotency_key`, sent as the `Idempotency-Key` header. You choose the value — any unique string, one per action you intend to perform; nothing issues it and there is nothing to look up. Re-sending the same key with the same arguments after a timeout or a dropped connection replays the original response instead of running the action twice. Keys are scoped per API key and per endpoint and kept for 24 hours. Reusing a key with different arguments returns `409`, as does reusing one while the first request is still in flight.
+>
+> Only successful calls are remembered, so a `422` does not burn the key and you can correct the request and re-send it under the same one. A **dry run succeeds**, though, so it does burn the key — use a fresh key for the real action afterwards. Omit the field entirely and the call is treated as a fresh action, like every other call in this server.
+
+It also exposes three **MCP prompts**:
 
 | Prompt | Purpose |
 | --- | --- |
 | `create_csvbox_sheet` | Make the host client's own LLM build a complete CSVBox sheet (no server-side LLM key needed). |
 | `csvbox_sheet_functions` | Make the host client's own LLM author virtual columns, validation functions, and data transforms (no server-side LLM key needed). |
+| `recover_widget_import` | Walk the host client's own LLM through re-submitting a failed import's stored raw file as a **second** import, for when the original's history must stay intact or a corrected file is going in its place. Prefer `retry_import` for a plain relaunch — it now works for every origin. Takes the failed import's `slug`. |
 
 ### Prompt → sheet generation
 
@@ -148,9 +178,35 @@ CSVBOX_API_KEY=your_api_key
 CSVBOX_API_SECRET=your_api_secret
 ```
 
-CSVBox credentials are **only** required for the API-backed tools (`create_sheet`, `update_sheet`, `patch_sheet`, `create_importer_from_prompt`). `validate_schema` and `generate_import_code` work without any credentials.
+CSVBox credentials are **only** required for the API-backed tools (`create_sheet`, `update_sheet`, `patch_sheet`, `create_importer_from_prompt`, `submit_file`, `list_imports`, `get_import`, `list_import_chunks`, `list_import_errors`, `get_account_usage`). `validate_schema` and `generate_import_code` work without any credentials.
 
 > **Auth header note:** the client sends `x-csvbox-api-key` and `x-csvbox-secret-api-key` (matching the CSVBox reference payloads). These are defined as constants in `src/services/csvbox-api.ts` if your account uses different header names.
+
+To point the API-backed tools at a non-production backend (e.g. local/staging), set `CSVBOX_API_BASE_URL` (defaults to `https://api.csvbox.io`):
+
+```bash
+CSVBOX_API_BASE_URL=https://api.csvbox.test
+```
+
+> **Your credentials go wherever this points.** `CSVBOX_API_KEY` and `CSVBOX_API_SECRET` are attached to every request regardless of the base URL, so a typo'd or untrusted host receives your live CSVBox credentials — in cleartext if the URL is `http://`. Always pair a non-production base URL with non-production credentials, and keep the scheme `https` for anything that is not `localhost`/`127.0.0.1`.
+
+### Trusting a local or corporate certificate authority
+
+Node verifies server certificates against its **own bundled CA list** and never reads the operating system's certificate store. A backend whose certificate was issued by a local development CA (Laravel Herd/Valet, mkcert) or re-signed by a corporate TLS-inspecting proxy therefore fails even when that CA is installed and trusted by the rest of the machine. Point `CSVBOX_CA_CERT_FILE` at the issuing CA's PEM to trust it **in addition to** Node's defaults:
+
+```bash
+# one path, or several separated by ";" or ","
+CSVBOX_CA_CERT_FILE=/Users/you/.config/herd/config/valet/CA/LaravelValetCASelfSigned.crt
+```
+
+| Local CA | Where its PEM lives |
+| --- | --- |
+| Laravel Herd / Valet | `~/.config/herd/config/valet/CA/LaravelValetCASelfSigned.crt` (Windows: `C:\Users\<you>\.config\herd\...`) |
+| mkcert | `rootCA.pem` inside the directory `mkcert -CAROOT` prints |
+
+Certificate verification stays on, and publicly-issued certificates keep verifying as before — the configured CA is added to the default list, not substituted for it. A path that cannot be read, or a file with no certificate in it, fails the call immediately with an error naming the path, rather than quietly falling back to default-only trust.
+
+> **Do not use `NODE_TLS_REJECT_UNAUTHORIZED=0`.** It is process-wide and silent, applies to production as much as to your dev backend, and would hand `CSVBOX_API_KEY` and `CSVBOX_API_SECRET` to whatever answers the socket. This server deliberately ships **no** setting that disables certificate verification; trusting the issuing CA solves the same problem without that exposure.
 
 ### Client identification
 
@@ -415,6 +471,40 @@ Returns `{ "generated_schema": { ... }, "source": ..., "validation": { ... }, "a
 // generate_import_code
 { "framework": "react" }
 ```
+
+## Troubleshooting
+
+Every API-backed tool answers with one JSON envelope. On failure it carries `ok: false`, `status` (the HTTP status, or `null` when no response was received), `error`, and CSVBox's own body in `details`. When **no response was received** — nothing left the process, or nothing came back — three more fields appear:
+
+| Field | Meaning |
+| --- | --- |
+| `code` | The transport-level code verbatim: `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `ECONNREFUSED`, `ENOTFOUND`, `ETIMEDOUT`, … |
+| `retryable` | Whether repeating the identical call could ever succeed. `false` means the failure is deterministic — fix the configuration instead of retrying. |
+| `hint` | The host that was targeted and the change that would address this class of failure. |
+
+All three are **absent** when CSVBox answered with a non-2xx status (422, 404, 500 …), because then the transport worked and `status` plus `details` already explain it.
+
+### `unable to verify the first certificate`
+
+```json
+{ "ok": false, "status": null, "error": "unable to verify the first certificate" }
+```
+
+`status: null` means **the request never reached the server** — Node rejected the TLS handshake because it could not verify the certificate chain. Retrying is futile: the condition is deterministic and the result is identical every time (`retryable: false` says so).
+
+Almost always one of two causes: `CSVBOX_API_BASE_URL` points at a local backend with a development certificate, or a corporate TLS-inspecting proxy sits in front of the connection. Three remedies work:
+
+| Remedy | Notes |
+| --- | --- |
+| `CSVBOX_CA_CERT_FILE=<path to CA PEM>` | **Recommended.** The only one that works from `.env`. See [Trusting a local or corporate certificate authority](#trusting-a-local-or-corporate-certificate-authority). |
+| `NODE_EXTRA_CA_CERTS=<path to CA PEM>` | Node's own variable. Works **only** when set by your MCP client's `env` block or by the launching shell — Node consumes it before application code runs, so setting it in `.env` has no effect at all (dotenv assigns it far too late). |
+| `node --use-system-ca` | Node ≥ 22.15. Uses the OS certificate store, so it works if the CA is installed there. Requires control over the launch command. |
+
+If the chain verifies but you now get a different error, that is progress — the TLS problem is solved and whatever follows is an HTTP-level matter.
+
+### `ECONNREFUSED` / `ENOTFOUND`
+
+Also `status: null`, but nothing to do with certificates: no reachable service answered at `CSVBOX_API_BASE_URL`. Check that the backend is running and that the host and port are right.
 
 ## Supported column types
 

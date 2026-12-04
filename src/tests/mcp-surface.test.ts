@@ -9,6 +9,8 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+
 import { createServer } from "../index.js";
 import { VERSION } from "../version.js";
 import { connectHarness } from "./support/mcp-harness.js";
@@ -16,20 +18,32 @@ import { createHttpStub } from "./support/http-stub.js";
 import { withCleanEnv } from "./support/env.js";
 import { SHEET_SYSTEM_PROMPT } from "../prompts/sheet-system-prompt.js";
 import { FUNCTIONS_SYSTEM_PROMPT } from "../prompts/functions-system-prompt.js";
+import { RECOVERY_WORKFLOW } from "../prompts/recover-widget-import.js";
 
 const TOOL_NAMES = [
+  "cancel_import",
   "create_importer_from_prompt",
   "create_sheet",
   "generate_import_code",
   "generate_sheet_functions",
   "generate_sheet_json",
+  "get_account_usage",
+  "get_import",
+  "list_import_chunks",
+  "list_import_errors",
+  "list_imports",
   "patch_sheet",
+  "retry_import",
   "submit_file",
   "update_sheet",
   "validate_schema",
 ];
 
-const PROMPT_NAMES = ["create_csvbox_sheet", "csvbox_sheet_functions"];
+const PROMPT_NAMES = [
+  "create_csvbox_sheet",
+  "csvbox_sheet_functions",
+  "recover_widget_import",
+];
 
 /** Documented arguments per tool, and which of them are required. */
 const TOOL_ARGS: Record<string, { all: string[]; required: string[] }> = {
@@ -60,11 +74,42 @@ const TOOL_ARGS: Record<string, { all: string[]; required: string[] }> = {
     ],
     required: ["sheet_license_key"],
   },
+  list_imports: { all: ["page", "per_page", "params"], required: [] },
+  get_import: { all: ["slug"], required: ["slug"] },
+  list_import_chunks: {
+    all: ["slug", "page", "per_page", "params"],
+    required: ["slug"],
+  },
+  list_import_errors: {
+    all: ["slug", "page", "per_page", "params"],
+    required: ["slug"],
+  },
+  retry_import: {
+    all: ["slug", "confirm", "dry_run", "idempotency_key"],
+    required: ["slug", "confirm"],
+  },
+  cancel_import: {
+    all: ["slug", "confirm", "dry_run", "idempotency_key"],
+    required: ["slug", "confirm"],
+  },
+  get_account_usage: { all: [], required: [] },
 };
+
+/** Import-write tools: mutating, so they must not advertise a read-only hint. */
+const IMPORT_WRITE_TOOLS = ["retry_import", "cancel_import"];
+
+/** Tools whose reads must be advertised as non-mutating. */
+const READ_ONLY_TOOLS = [
+  "list_imports",
+  "get_import",
+  "list_import_chunks",
+  "list_import_errors",
+  "get_account_usage",
+];
 
 // --- 4.1 / 4.2 Inventory --------------------------------------------------
 
-test("the server advertises exactly the nine documented tools", async (t) => {
+test("the server advertises exactly the sixteen documented tools", async (t) => {
   const h = await connectHarness();
   t.after(() => h.close());
 
@@ -73,7 +118,7 @@ test("the server advertises exactly the nine documented tools", async (t) => {
   assert.equal(new Set(names).size, names.length, "duplicate tool name");
 });
 
-test("the server advertises exactly the two documented prompts", async (t) => {
+test("the server advertises exactly the three documented prompts", async (t) => {
   const h = await connectHarness();
   t.after(() => h.close());
 
@@ -118,6 +163,86 @@ test("every tool carries a description and a usable input schema", async (t) => 
       `${tool.name} marks the wrong arguments required`
     );
   }
+});
+
+// --- 4.3b Read-only annotations -------------------------------------------
+
+test("the import-read tools advertise themselves as read-only", async (t) => {
+  const h = await connectHarness();
+  t.after(() => h.close());
+
+  const { tools } = await h.client.listTools();
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+
+  for (const name of READ_ONLY_TOOLS) {
+    const annotations = byName.get(name)?.annotations;
+    assert.ok(annotations, `${name} carries no annotations`);
+    assert.equal(annotations.readOnlyHint, true, `${name} is not readOnlyHint`);
+    assert.equal(annotations.idempotentHint, true, `${name} is not idempotent`);
+    assert.equal(annotations.openWorldHint, true, `${name} is not openWorld`);
+  }
+
+  // The mutating tools must not claim read-only, or the hint is worthless.
+  for (const name of [
+    "create_sheet",
+    "update_sheet",
+    "patch_sheet",
+    "submit_file",
+    ...IMPORT_WRITE_TOOLS,
+  ]) {
+    assert.notEqual(
+      byName.get(name)?.annotations?.readOnlyHint,
+      true,
+      `${name} wrongly claims to be read-only`
+    );
+  }
+});
+
+test("cancel_import is the only import tool flagged destructive", async (t) => {
+  const h = await connectHarness();
+  t.after(() => h.close());
+
+  const { tools } = await h.client.listTools();
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+
+  // A host that gates destructive calls behind confirmation reads this hint.
+  // Cancelling cannot be undone, so it must carry it; retrying starts a fresh
+  // attempt and must not, or every retry prompts for nothing.
+  assert.equal(byName.get("cancel_import")?.annotations?.destructiveHint, true);
+  assert.equal(byName.get("retry_import")?.annotations?.destructiveHint, false);
+
+  // Retrying twice runs two attempts, so it cannot claim idempotence.
+  assert.equal(byName.get("retry_import")?.annotations?.idempotentHint, false);
+});
+
+// --- 4.3c A no-argument tool is callable without an `arguments` field -----
+
+test("get_account_usage is invokable when the call omits arguments entirely", async (t) => {
+  const stub = createHttpStub();
+  stub.install();
+  const h = await connectHarness();
+  t.after(async () => {
+    await h.close();
+    stub.restore();
+  });
+
+  // `params.arguments` is optional in the MCP spec. Declaring an empty
+  // `inputSchema` used to make the SDK parse `undefined` against `z.object({})`
+  // and answer -32602, so this tool could never be called by a client that
+  // omits the field. Driving the request through the raw client protects the
+  // fix — `callRaw` always sends `arguments`, so it cannot catch this.
+  const result = await withCleanEnv(
+    { CSVBOX_API_KEY: "k", CSVBOX_API_SECRET: "s" },
+    () =>
+      h.client.request(
+        { method: "tools/call", params: { name: "get_account_usage" } },
+        CallToolResultSchema
+      )
+  );
+
+  assert.notEqual(result.isError, true, JSON.stringify(result));
+  assert.equal(stub.requests.length, 1, "the handler never ran");
+  assert.equal(stub.last().url, "/1.1/account/usage");
 });
 
 // --- 4.4 No credentials, no I/O -------------------------------------------
@@ -256,6 +381,58 @@ test("the functions prompt returns its system prompt, request and sheet", async 
   );
   assert.match(withoutSheetText, /Not supplied/);
   assert.match(withoutSheetText, /do not invent others/);
+});
+
+test("the recovery prompt carries the ordered workflow and its stop condition", async (t) => {
+  const h = await connectHarness();
+  t.after(() => h.close());
+
+  const result = await h.client.getPrompt({
+    name: "recover_widget_import",
+    arguments: { slug: "imp_widget_1" },
+  });
+
+  assert.equal(result.messages.length, 1);
+  const text = String((result.messages[0].content as { text: string }).text);
+  assert.ok(text.includes(RECOVERY_WORKFLOW), "workflow text missing");
+  assert.match(text, /imp_widget_1/);
+
+  // Order is the contract: reading the import has to precede re-submitting it,
+  // because the URL submit_file needs only exists in get_import's response.
+  const readAt = text.indexOf("get_import");
+  const submitAt = text.indexOf("submit_file");
+  assert.ok(readAt >= 0 && submitAt > readAt, "get_import must precede submit_file");
+
+  // The stop condition is the reason this is a prompt and not a description:
+  // a model that skips it calls submit_file with an empty URL.
+  assert.match(text, /If `raw_file_url` is null, STOP/);
+  assert.match(text, /31 days/);
+  // The workflow must steer toward an in-place retry, not away from it. It used
+  // to say "Never call retry_import on the original widget slug", which was
+  // right while the backend refused widget imports and is now the opposite of
+  // the cheapest correct action.
+  assert.match(text, /Prefer `retry_import` on the original slug/);
+  assert.doesNotMatch(
+    text,
+    /Never call `retry_import`/,
+    "the workflow forbids the in-place retry the backend now supports"
+  );
+  assert.match(text, /has_header: 1/);
+
+  // Without the override argument the workflow must not name a second sheet.
+  assert.ok(
+    !/Re-submit into sheet/.test(text),
+    "omitted sheet_license_key still produced a re-target instruction"
+  );
+
+  const retargeted = await h.client.getPrompt({
+    name: "recover_widget_import",
+    arguments: { slug: "imp_widget_1", sheet_license_key: "sheet_abc" },
+  });
+  assert.match(
+    String((retargeted.messages[0].content as { text: string }).text),
+    /Re-submit into sheet sheet_abc/
+  );
 });
 
 // --- 4.9 Version identity -------------------------------------------------

@@ -1,6 +1,7 @@
 import axios, { AxiosInstance, isAxiosError } from "axios";
 
 import { VERSION } from "../version.js";
+import { getHttpsAgent } from "./tls-agent.js";
 
 /**
  * CSVBox REST API client.
@@ -28,6 +29,12 @@ const CLIENT_HEADER = "x-csvbox-client";
 const CLIENT_VERSION_HEADER = "x-csvbox-client-version";
 const CLIENT_ID = "mcp";
 
+/**
+ * Optional replay safety on the import-write endpoints. The caller supplies
+ * the value; nothing issues it and there is nothing to look up.
+ */
+const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+
 /** Normalized result shapes returned to every API-backed tool. */
 export type ApiSuccess = { ok: true; status: number; data: unknown };
 export type ApiFailure = {
@@ -35,6 +42,20 @@ export type ApiFailure = {
   status: number | null;
   error: string;
   details?: unknown;
+  /**
+   * Diagnostics for a failure where no HTTP response was received — a TLS
+   * trust failure, an unreachable host, a timeout, or unusable configuration.
+   * All three are absent when CSVBox answered with a non-2xx status, because
+   * then the transport worked and `status`/`details` already tell the story.
+   *
+   * `code` is the transport-level identifier verbatim (`ECONNREFUSED`,
+   * `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, ...). `retryable` says whether
+   * repeating the identical call could ever succeed without changing the
+   * configuration. `hint` names the host that was targeted and the remedy.
+   */
+  code?: string;
+  retryable?: boolean;
+  hint?: string;
 };
 export type ApiResult = ApiSuccess | ApiFailure;
 
@@ -55,11 +76,19 @@ function getCredentials(): { key: string; secret: string } {
   return { key, secret };
 }
 
+/** The base URL a request would target, resolved the same way `buildClient` does. */
+function effectiveBaseUrl(): string {
+  return process.env.CSVBOX_API_BASE_URL || DEFAULT_BASE_URL;
+}
+
 /** Build an Axios instance with auth headers attached from current env. */
 function buildClient(): AxiosInstance {
   const { key, secret } = getCredentials();
+  // Throws when CSVBOX_CA_CERT_FILE is set but unusable, which `request()`
+  // turns into a pre-flight failure alongside the missing-credential errors.
+  const httpsAgent = getHttpsAgent();
   return axios.create({
-    baseURL: process.env.CSVBOX_API_BASE_URL || DEFAULT_BASE_URL,
+    baseURL: effectiveBaseUrl(),
     timeout: 30_000,
     headers: {
       Accept: "application/json",
@@ -69,7 +98,98 @@ function buildClient(): AxiosInstance {
       [CLIENT_HEADER]: CLIENT_ID,
       [CLIENT_VERSION_HEADER]: VERSION,
     },
+    // Omitted entirely when no extra CA is configured, so the unconfigured
+    // path keeps using Node's global agent exactly as it did before.
+    ...(httpsAgent ? { httpsAgent } : {}),
   });
+}
+
+/**
+ * How a transport failure behaves, by its code.
+ *
+ * `trust` — the certificate chain was rejected. `connection` — nothing usable
+ * answered at the configured address. `transient` — the attempt was cut short
+ * and the same call may work next time. Only `transient` is retryable; the
+ * other two repeat identically until the configuration or the server changes.
+ */
+type TransportClass = "trust" | "connection" | "transient";
+
+const TRANSPORT_CLASSES: Record<string, TransportClass> = {
+  // The chain could not be tied to a trusted authority. OpenSSL picks among
+  // these by how far it got: no issuer found at all, an issuer found by name
+  // whose signature does not check out (two CAs sharing a subject name), or a
+  // self-signed certificate somewhere in the chain. All are answered by naming
+  // the real issuing CA.
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: "trust",
+  UNABLE_TO_GET_ISSUER_CERT: "trust",
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: "trust",
+  CERT_SIGNATURE_FAILURE: "trust",
+  CERT_UNTRUSTED: "trust",
+  SELF_SIGNED_CERT_IN_CHAIN: "trust",
+  DEPTH_ZERO_SELF_SIGNED_CERT: "trust",
+  // Validity-period and hostname failures are also trust-class, but no client
+  // setting fixes them, so they get their own wording in `hintFor`.
+  CERT_HAS_EXPIRED: "trust",
+  CERT_NOT_YET_VALID: "trust",
+  ERR_TLS_CERT_ALTNAME_INVALID: "trust",
+  ENOTFOUND: "connection",
+  ECONNREFUSED: "connection",
+  // Axios reports a timeout as ECONNABORTED by default, or ETIMEDOUT when
+  // `transitional.clarifyTimeoutError` is on; both mean the same thing here.
+  ETIMEDOUT: "transient",
+  ECONNABORTED: "transient",
+  ECONNRESET: "transient",
+};
+
+/**
+ * One or two sentences naming the host that was targeted and the change that
+ * would address this class of failure.
+ *
+ * Never interpolates the key or the secret, and never suggests disabling
+ * certificate verification — `NODE_TLS_REJECT_UNAUTHORIZED=0` is process-wide
+ * and would send these credentials to whatever answers the socket. Trusting the
+ * issuing CA fixes the same problem with verification left on.
+ */
+function hintFor(code: string | undefined, baseUrl: string): string {
+  switch (code) {
+    case "CERT_HAS_EXPIRED":
+    case "CERT_NOT_YET_VALID":
+      return `No response from ${baseUrl} — its certificate is outside its validity period (expired, or not yet valid), so the connection was rejected before the request was sent. Either the certificate has to be reissued on the server or this machine's clock is wrong; a client setting cannot work around it.`;
+    case "ERR_TLS_CERT_ALTNAME_INVALID":
+      return `No response from ${baseUrl} — the server's certificate is not valid for that hostname, so the connection was rejected before the request was sent. Check CSVBOX_API_BASE_URL against the names the certificate actually covers.`;
+    default:
+      break;
+  }
+
+  switch (TRANSPORT_CLASSES[code ?? ""]) {
+    case "trust":
+      return `No response from ${baseUrl} — the request never reached the server, because Node could not verify its certificate chain against the certificate authorities it trusts. Node ignores the OS certificate store, so a CA trusted by the rest of the machine still has to be named explicitly: set CSVBOX_CA_CERT_FILE to the PEM file of the authority that issued this certificate (for a Laravel Herd/Valet backend that is the Valet CA under ~/.config/herd/config/valet/CA; for mkcert it is rootCA.pem under "mkcert -CAROOT").`;
+    case "connection":
+      return `No response from ${baseUrl} — nothing reachable answered at that address. The backend may not be running, or CSVBOX_API_BASE_URL may name the wrong host or port.`;
+    case "transient":
+      return `No response from ${baseUrl} — the connection was cut short rather than refused, so the same call may succeed if repeated.`;
+    default:
+      return `No response from ${baseUrl} — the request failed before any reply was received. Check that CSVBOX_API_BASE_URL is reachable from this machine.`;
+  }
+}
+
+/** Diagnostics for a failure that produced no HTTP response. */
+function transportDiagnostics(code: string | undefined): {
+  code?: string;
+  retryable: boolean;
+  hint: string;
+} {
+  const baseUrl = effectiveBaseUrl();
+  return {
+    ...(code ? { code } : {}),
+    // An unrecognized code is reported as not retryable on purpose. The failure
+    // this whole path exists to stop is an agent retrying a deterministic error
+    // forever; a wrong `false` costs one skipped retry, a wrong `true` costs an
+    // unbounded loop. The raw `code` is passed through either way, so a caller
+    // that knows better can decide for itself.
+    retryable: TRANSPORT_CLASSES[code ?? ""] === "transient",
+    hint: hintFor(code, baseUrl),
+  };
 }
 
 /** Wrap a request, normalizing both transport and credential errors. */
@@ -80,11 +200,13 @@ async function request(
   try {
     client = buildClient();
   } catch (err) {
-    // Missing-credential error — surface before any network call.
+    // A missing credential or an unusable CA certificate file — surfaced
+    // before any network call, and never fixed by trying again.
     return {
       ok: false,
       status: null,
       error: err instanceof Error ? err.message : "Failed to build API client",
+      retryable: false,
     };
   }
 
@@ -93,17 +215,35 @@ async function request(
     return { ok: true, status: res.status, data: res.data };
   } catch (err) {
     if (isAxiosError(err)) {
+      // A response means the transport worked and CSVBox answered: that path
+      // keeps exactly the envelope it has always had, with no diagnostics
+      // bolted on, since `status` and `details` already carry the explanation.
+      if (err.response) {
+        return {
+          ok: false,
+          status: err.response.status,
+          error: err.message,
+          details: err.response.data,
+        };
+      }
+
+      // No response: classify it. Axios's http adapter preserves the
+      // underlying Node error's `code` and also exposes the original as
+      // `cause`; reading both covers the wrapping differences between axios
+      // versions.
+      const cause = err.cause as { code?: string } | undefined;
       return {
         ok: false,
-        status: err.response?.status ?? null,
+        status: null,
         error: err.message,
-        details: err.response?.data,
+        ...transportDiagnostics(err.code ?? cause?.code),
       };
     }
     return {
       ok: false,
       status: null,
       error: err instanceof Error ? err.message : "Unknown API error",
+      retryable: false,
     };
   }
 }
@@ -172,4 +312,98 @@ export function submitFile(payload: SubmitFilePayload): Promise<ApiResult> {
       headers: { "Content-Type": undefined },
     });
   });
+}
+
+/** GET /1.1/import — list imports (paginated). */
+export function listImports(params?: Record<string, unknown>): Promise<ApiResult> {
+  return request((client) => client.get("/1.1/import", { params }));
+}
+
+/** GET /1.1/import/{slug} — fetch a single import. */
+export function getImport(slug: string): Promise<ApiResult> {
+  return request((client) => client.get(`/1.1/import/${encodeURIComponent(slug)}`));
+}
+
+/** GET /1.1/import/{slug}/chunks — list a split import's chunks (paginated). */
+export function listImportChunks(
+  slug: string,
+  params?: Record<string, unknown>
+): Promise<ApiResult> {
+  return request((client) =>
+    client.get(`/1.1/import/${encodeURIComponent(slug)}/chunks`, { params })
+  );
+}
+
+/** GET /1.1/import/{slug}/errors — list an import's row-level errors (paginated). */
+export function listImportErrors(
+  slug: string,
+  params?: Record<string, unknown>
+): Promise<ApiResult> {
+  return request((client) =>
+    client.get(`/1.1/import/${encodeURIComponent(slug)}/errors`, { params })
+  );
+}
+
+/**
+ * Body shared by the two import-write endpoints.
+ *
+ * Both gate the action behind `confirm`: without it they answer 422 and change
+ * nothing, so it is not optional here. `dry_run` returns the import as it
+ * would look afterwards, with `dry_run: true` on the payload, and mutates
+ * nothing.
+ */
+export type ImportActionBody = { confirm: boolean; dry_run?: boolean };
+
+/**
+ * Per-request config carrying the caller's idempotency key, or nothing when
+ * none was supplied — an absent header means the request gets no replay
+ * guarantee, which is the default for every other call in this client.
+ *
+ * Returned as a per-request config rather than folded into the instance
+ * headers because axios merges per-request headers over the defaults key by
+ * key, so this adds one header without disturbing auth or identification.
+ */
+function idempotencyConfig(key?: string) {
+  return key ? { headers: { [IDEMPOTENCY_KEY_HEADER]: key } } : undefined;
+}
+
+/**
+ * POST /1.1/import/{slug}/retry — re-run a failed or partial import.
+ *
+ * Both this and `cancelImport` address the import by its slug, the same
+ * identifier the GET endpoints take; the API reference spells the path
+ * parameter `importer_license_key`, which is that slug under another name.
+ */
+export function retryImport(
+  slug: string,
+  body: ImportActionBody,
+  idempotencyKey?: string
+): Promise<ApiResult> {
+  return request((client) =>
+    client.post(
+      `/1.1/import/${encodeURIComponent(slug)}/retry`,
+      body,
+      idempotencyConfig(idempotencyKey)
+    )
+  );
+}
+
+/** POST /1.1/import/{slug}/cancel — mark a non-terminal import cancelled. */
+export function cancelImport(
+  slug: string,
+  body: ImportActionBody,
+  idempotencyKey?: string
+): Promise<ApiResult> {
+  return request((client) =>
+    client.post(
+      `/1.1/import/${encodeURIComponent(slug)}/cancel`,
+      body,
+      idempotencyConfig(idempotencyKey)
+    )
+  );
+}
+
+/** GET /1.1/account/usage — fetch account usage. */
+export function getAccountUsage(): Promise<ApiResult> {
+  return request((client) => client.get("/1.1/account/usage"));
 }
