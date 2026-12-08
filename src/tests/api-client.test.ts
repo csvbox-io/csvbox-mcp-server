@@ -1011,6 +1011,13 @@ test("a CA file with no certificate in it is rejected, not silently ignored", as
   assert.equal(result.status, null);
   assert.match(result.error, /no PEM certificate/);
   assert.match(result.error, /CSVBOX_CA_CERT_FILE/);
+  // Same as the unreadable-path case: repeating this call cannot help until
+  // the file changes, and an agent told otherwise will retry it forever.
+  assert.equal(result.retryable, false);
+  assert.ok(
+    result.error.includes(notACert),
+    "the error must name the file that contained no certificate"
+  );
   assert.deepEqual(stub.requests, [], "no request may be attempted");
 });
 

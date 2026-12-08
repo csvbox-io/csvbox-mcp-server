@@ -51,6 +51,19 @@ export async function fillField(page: Page, name: string, value: string): Promis
 }
 
 /**
+ * Set a boolean field (e.g. `confirm`, `dry_run`). Inspector renders these as
+ * a checkbox whose accessible name is the parameter name — verified against
+ * the live UI rather than assumed, since a boolean could equally have been a
+ * switch or a two-option combobox.
+ *
+ * `setChecked` is used rather than `click` so a test states the value it wants
+ * instead of toggling whatever was there.
+ */
+export async function setCheckbox(page: Page, name: string, value: boolean): Promise<void> {
+  await page.getByRole('checkbox', { name, exact: true }).setChecked(value);
+}
+
+/**
  * Select a value for an enum field (e.g. `mode`, `framework`). These render
  * as a combobox: click the field to open a listbox, then click the option.
  * If focus is moving here from a different field (e.g. right after filling

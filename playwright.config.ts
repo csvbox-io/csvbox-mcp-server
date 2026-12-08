@@ -11,6 +11,23 @@ const REPO_ROOT = process.cwd();
 const DIST_INDEX = path.join(REPO_ROOT, 'dist', 'index.js');
 const NO_ENV_CWD = path.join(REPO_ROOT, 'e2e', 'support', 'no-env-cwd');
 
+/**
+ * The credentials pinned into the spawned server, as sentinels.
+ *
+ * Exported so the secret-non-disclosure sweep asserts against the SAME values
+ * this config injects. Two copies of these strings would drift, and the sweep
+ * would then be asserting that output does not contain a credential nobody
+ * configured — a test that passes for the wrong reason.
+ *
+ * Distinctive on purpose: an exact substring search for any of them answers
+ * "did a credential leak into this output" with no judgement involved.
+ */
+export const PINNED_CREDENTIALS = {
+  csvboxApiKey: 'e2e-mock-csvbox-key',
+  csvboxApiSecret: 'e2e-mock-csvbox-secret',
+  anthropicApiKey: 'e2e-mock-anthropic-key',
+} as const;
+
 export default defineConfig({
   testDir: 'e2e',
   fullyParallel: false,
@@ -52,9 +69,9 @@ export default defineConfig({
       command: [
         'npm run build &&',
         'npx @modelcontextprotocol/inspector',
-        `-e CSVBOX_API_KEY=e2e-mock-csvbox-key`,
-        `-e CSVBOX_API_SECRET=e2e-mock-csvbox-secret`,
-        `-e ANTHROPIC_API_KEY=e2e-mock-anthropic-key`,
+        `-e CSVBOX_API_KEY=${PINNED_CREDENTIALS.csvboxApiKey}`,
+        `-e CSVBOX_API_SECRET=${PINNED_CREDENTIALS.csvboxApiSecret}`,
+        `-e ANTHROPIC_API_KEY=${PINNED_CREDENTIALS.anthropicApiKey}`,
         `-e LLM_PROVIDER=anthropic`,
         `-e CSVBOX_API_BASE_URL=${MOCK_CSVBOX_URL}`,
         `-e ANTHROPIC_BASE_URL=${MOCK_LLM_URL}`,

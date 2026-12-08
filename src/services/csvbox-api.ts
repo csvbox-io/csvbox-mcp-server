@@ -192,6 +192,92 @@ function transportDiagnostics(code: string | undefined): {
   };
 }
 
+/**
+ * Replace this process's credentials with a marker, anywhere in a value.
+ *
+ * The failure this closes was found by a probe, not by reading the code: an
+ * upstream error body is passed through verbatim as `details`, so a response
+ * that echoes the request's own authentication headers — a debug endpoint, a
+ * verbose validation error, a proxy's error page — puts the API key and secret
+ * straight into the tool result, and from there into the model's context, the
+ * host's logs and the session transcript.
+ *
+ * It is not hypothetical in one specific way: `CSVBOX_API_BASE_URL` is
+ * operator-configurable, so "whatever answers that socket" decides what ends
+ * up in `details`. Scrubbing on the way out costs nothing and does not depend
+ * on trusting the other end.
+ *
+ * Only the values this process actually holds are scrubbed — nothing is
+ * guessed from shape — so a payload that merely looks key-like is untouched.
+ * Short values are skipped: a one- or two-character secret (only ever a
+ * misconfiguration) would otherwise redact unrelated text everywhere it
+ * appeared and make the result unreadable.
+ */
+const REDACTION = "[redacted by csvbox-mcp-server]";
+const MIN_REDACTABLE_LENGTH = 8;
+
+function secretsToScrub(): string[] {
+  return [process.env.CSVBOX_API_KEY, process.env.CSVBOX_API_SECRET].filter(
+    (value): value is string =>
+      typeof value === "string" && value.length >= MIN_REDACTABLE_LENGTH
+  );
+}
+
+/**
+ * Walk a parsed JSON value, replacing credential occurrences in strings and in
+ * object KEYS. Non-JSON values are returned as they are.
+ *
+ * Depth-bounded. The input is attacker-influenced (it is an upstream response
+ * body), and an unbounded walk over a deeply nested payload is a stack
+ * overflow in the error path — which is the one path that must not fail.
+ */
+function scrub(value: unknown, secrets: string[], depth = 0): unknown {
+  if (secrets.length === 0 || depth > 12) return value;
+
+  if (typeof value === "string") {
+    let out = value;
+    for (const secret of secrets) {
+      if (out.includes(secret)) out = out.split(secret).join(REDACTION);
+    }
+    return out;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((entry) => scrub(entry, secrets, depth + 1));
+  }
+
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[scrub(key, secrets, depth + 1) as string] = scrub(
+        entry,
+        secrets,
+        depth + 1
+      );
+    }
+    return out;
+  }
+
+  return value;
+}
+
+/** Scrub every field of a failure envelope that can carry upstream text. */
+function scrubFailure(failure: ApiFailure): ApiFailure {
+  const secrets = secretsToScrub();
+  if (secrets.length === 0) return failure;
+
+  return {
+    ...failure,
+    error: scrub(failure.error, secrets) as string,
+    ...(failure.details !== undefined
+      ? { details: scrub(failure.details, secrets) }
+      : {}),
+    ...(failure.hint !== undefined
+      ? { hint: scrub(failure.hint, secrets) as string }
+      : {}),
+  };
+}
+
 /** Wrap a request, normalizing both transport and credential errors. */
 async function request(
   fn: (client: AxiosInstance) => Promise<{ status: number; data: unknown }>
@@ -212,19 +298,27 @@ async function request(
 
   try {
     const res = await fn(client);
-    return { ok: true, status: res.status, data: res.data };
+    // Scrubbed on the success path too. A 2xx body that contains this
+    // process's own API key or secret is an echo by definition — no legitimate
+    // CSVBox payload carries them — so there is nothing to lose here and the
+    // same disclosure channel is closed for a 200 as for a 400.
+    return {
+      ok: true,
+      status: res.status,
+      data: scrub(res.data, secretsToScrub()),
+    };
   } catch (err) {
     if (isAxiosError(err)) {
       // A response means the transport worked and CSVBox answered: that path
       // keeps exactly the envelope it has always had, with no diagnostics
       // bolted on, since `status` and `details` already carry the explanation.
       if (err.response) {
-        return {
+        return scrubFailure({
           ok: false,
           status: err.response.status,
           error: err.message,
           details: err.response.data,
-        };
+        });
       }
 
       // No response: classify it. Axios's http adapter preserves the
@@ -232,19 +326,19 @@ async function request(
       // `cause`; reading both covers the wrapping differences between axios
       // versions.
       const cause = err.cause as { code?: string } | undefined;
-      return {
+      return scrubFailure({
         ok: false,
         status: null,
         error: err.message,
         ...transportDiagnostics(err.code ?? cause?.code),
-      };
+      });
     }
-    return {
+    return scrubFailure({
       ok: false,
       status: null,
       error: err instanceof Error ? err.message : "Unknown API error",
       retryable: false,
-    };
+    });
   }
 }
 

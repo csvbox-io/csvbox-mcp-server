@@ -16,6 +16,14 @@ export function registerCreateSheet(server: McpServer): void {
       description:
         "Create a new CSVBox sheet via POST /1.1/sheet. Input: { sheet }. Returns the API response.",
       inputSchema: inputShape,
+      annotations: {
+        readOnlyHint: false,
+        // Each call creates another sheet rather than converging on one.
+        idempotentHint: false,
+        // Creating destroys nothing; there is no sheet to overwrite yet.
+        destructiveHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ sheet }) => {
       try {

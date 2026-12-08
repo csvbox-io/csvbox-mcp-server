@@ -25,6 +25,14 @@ export function registerGenerateSheetFunctions(server: McpServer): void {
       description:
         "Author CSVBox virtual_columns, validation_functions, and data_transforms from a natural-language prompt using a configured LLM. Does NOT call the CSVBox API — it returns JSON so you can REVIEW the generated JavaScript before applying it with patch_sheet. Collections the request does not imply are omitted, never returned as empty arrays. Returns { virtual_columns?, validation_functions?, data_transforms?, source, validation }. Requires ANTHROPIC_API_KEY or OPENAI_API_KEY; without one it returns an error pointing to the csvbox_sheet_functions MCP prompt. Input: { prompt, sheet? }.",
       inputSchema: inputShape,
+      annotations: {
+        // Returns function code for the caller to review; writes nothing.
+        readOnlyHint: true,
+        // Same non-determinism as generate_sheet_json.
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: true,
+      },
     },
     async ({ prompt, sheet }) => {
       try {

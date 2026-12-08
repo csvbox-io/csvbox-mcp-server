@@ -1,7 +1,11 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { cancelImport } from "../services/csvbox-api.js";
-import { respondWithApi } from "./support/tool-result.js";
+import { errorResult, respondWithApi } from "./support/tool-result.js";
+import {
+  IDEMPOTENCY_KEY_CONSTRAINT,
+  idempotencyKeyProblem,
+} from "./support/idempotency-key.js";
 
 const inputShape = {
   slug: z
@@ -26,7 +30,7 @@ const inputShape = {
     .min(1)
     .optional()
     .describe(
-      "Optional replay guard, sent as the Idempotency-Key header. Any unique string you choose (a UUID is the usual pick), one per action you intend to perform — nothing issues it. Re-sending the same key with the same arguments after a timeout or dropped connection replays the original response instead of running the cancel a second time. Scoped per API key and endpoint, and kept for 24 hours. Reusing a key with different arguments returns 409, as does reusing one while the first request is still running. Only successful calls are remembered, so a 422 does not burn the key — but a dry run succeeds and therefore does: use a fresh key for the real cancel. Omit it and the call is treated as a fresh action."
+      `Optional replay guard, sent as the Idempotency-Key header. Any unique string you choose (a UUID is the usual pick), one per action you intend to perform — nothing issues it. ${IDEMPOTENCY_KEY_CONSTRAINT} Re-sending the same key with the same arguments after a timeout or dropped connection replays the original response instead of running the cancel a second time. Scoped per API key and endpoint, and kept for 24 hours. Reusing a key with different arguments returns 409, as does reusing one while the first request is still running. Only successful calls are remembered, so a 422 does not burn the key — but a dry run succeeds and therefore does: use a fresh key for the real cancel. Omit it and the call is treated as a fresh action.`
     ),
 };
 
@@ -47,13 +51,20 @@ export function registerCancelImport(server: McpServer): void {
         openWorldHint: true,
       },
     },
-    async ({ slug, confirm, dry_run, idempotency_key }) =>
-      respondWithApi(() =>
+    async ({ slug, confirm, dry_run, idempotency_key }) => {
+      // Same reasoning as retry_import: see support/idempotency-key.ts.
+      if (idempotency_key !== undefined) {
+        const problem = idempotencyKeyProblem(idempotency_key);
+        if (problem) return errorResult(problem);
+      }
+
+      return respondWithApi(() =>
         cancelImport(
           slug,
           dry_run === undefined ? { confirm } : { confirm, dry_run },
           idempotency_key
         )
-      )
+      );
+    }
   );
 }

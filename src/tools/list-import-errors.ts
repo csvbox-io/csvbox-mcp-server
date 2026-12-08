@@ -2,7 +2,11 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { listImportErrors } from "../services/csvbox-api.js";
 import { respondWithApi } from "./support/tool-result.js";
-import { paginationShape, toQuery } from "./support/pagination.js";
+import {
+  MAX_ERRORS_PAGE_SIZE,
+  paginationShape,
+  toQuery,
+} from "./support/pagination.js";
 
 const inputShape = {
   slug: z
@@ -10,7 +14,8 @@ const inputShape = {
     .trim()
     .min(1)
     .describe("The import's slug (importer_license_key)."),
-  ...paginationShape,
+  // The errors endpoint honors 200 (MAX_ERRORS_PER_PAGE), unlike the other two.
+  ...paginationShape(MAX_ERRORS_PAGE_SIZE),
 };
 
 export function registerListImportErrors(server: McpServer): void {
@@ -24,12 +29,21 @@ export function registerListImportErrors(server: McpServer): void {
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
+        // See the note in list-imports.ts.
+        destructiveHint: false,
         openWorldHint: true,
       },
     },
     async ({ slug, ...pagination }) =>
-      respondWithApi(() => listImportErrors(slug, toQuery(pagination)), {
+      respondWithApi(() => listImportErrors(slug, toQuery(pagination, MAX_ERRORS_PAGE_SIZE)), {
         compact: true,
+        // An error message quotes the offending cell, and `column` is a header
+        // from the uploaded file — both are whatever the uploader put in the
+        // file. `hint` and `source` are CSVBox's own text and are not marked.
+        untrustedFields: [
+          "data.errors[].message — quotes the row's own content",
+          "data.errors[].column — a column header from the uploaded file",
+        ],
       })
   );
 }

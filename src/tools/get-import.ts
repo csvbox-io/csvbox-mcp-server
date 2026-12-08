@@ -22,9 +22,22 @@ export function registerGetImport(server: McpServer): void {
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
+        // See the note in list-imports.ts: the protocol default is true, so an
+        // omitted hint reads as "destructive" to a client that does not check
+        // readOnlyHint first.
+        destructiveHint: false,
         openWorldHint: true,
       },
     },
-    async ({ slug }) => respondWithApi(() => getImport(slug))
+    async ({ slug }) =>
+      respondWithApi(() => getImport(slug), {
+        // `file_name` is `original_filename` on the backend's upload record —
+        // whatever the uploader called the file. `user` is whatever the
+        // embedding application attached to the import.
+        untrustedFields: [
+          "data.file_name — named by whoever uploaded the file",
+          "data.user — supplied by the embedding application or the submitter",
+        ],
+      })
   );
 }

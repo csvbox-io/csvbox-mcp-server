@@ -2,6 +2,11 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { submitFile } from "../services/csvbox-api.js";
 import { errorResult } from "./support/tool-result.js";
+import { publicFileUrlProblem } from "./support/public-url.js";
+import {
+  MAX_INLINE_UPLOAD_BYTES,
+  readInlineUpload,
+} from "./support/inline-upload.js";
 
 const optionsShape = z
   .object({
@@ -21,13 +26,13 @@ const inputShape = {
     .string()
     .optional()
     .describe(
-      "Public URL of the file to import. Mutually exclusive with file_base64."
+      "Public URL of the file to import. Must be an absolute http or https URL with no credentials in it (no user:password@host) — CSVBox fetches this URL from its own server, so anything else is refused here without a request. Mutually exclusive with file_base64."
     ),
   file_base64: z
     .string()
     .optional()
     .describe(
-      "Base64-encoded file content for direct upload. This is an MCP-transport-only encoding: the server decodes it into raw bytes and sends CSVBox a true multipart/form-data 'file' part, never a base64 string. Mutually exclusive with public_file_url. Requires file_name. Prefer public_file_url for large files."
+      `Base64-encoded file content for direct upload, standard alphabet, line breaks allowed. This is an MCP-transport-only encoding: the server decodes it into raw bytes and sends CSVBox a true multipart/form-data 'file' part, never a base64 string. Content that is not valid base64 is refused rather than decoded leniently, because a lenient decode submits a corrupt file instead of reporting an error. Decoded size must be at most ${MAX_INLINE_UPLOAD_BYTES} bytes (10 MiB); use public_file_url for anything larger. Mutually exclusive with public_file_url. Requires file_name.`
     ),
   file_name: z
     .string()
@@ -58,6 +63,15 @@ export function registerSubmitFile(server: McpServer): void {
       description:
         "Submit a file for import via POST /1.1/file. Provide exactly one of public_file_url (JSON submission) or file_base64 + file_name (multipart direct upload — file_base64 is decoded server-side and sent to CSVBox as true binary multipart content, never as a base64 string). Input: { sheet_license_key, public_file_url? | (file_base64?, file_name?), file_sheet_name?, user?, options?, dynamic_columns? }. Returns the API response.",
       inputSchema: inputShape,
+      annotations: {
+        readOnlyHint: false,
+        // Two submissions are two imports, and rows may already have reached a
+        // destination by the time the second one runs.
+        idempotentHint: false,
+        // It adds an import; nothing existing is overwritten or removed.
+        destructiveHint: false,
+        openWorldHint: true,
+      },
     },
     async ({
       sheet_license_key,
@@ -86,6 +100,24 @@ export function registerSubmitFile(server: McpServer): void {
         return errorResult("file_name is required when using file_base64.");
       }
 
+      // Both remaining guards refuse BEFORE a request is built, so a bad
+      // argument costs no round trip and no import row.
+      if (hasUrl) {
+        // CSVBox fetches this URL server-side; see support/public-url.ts for
+        // why the check here is syntactic and what the backend owns.
+        const problem = publicFileUrlProblem(public_file_url!);
+        if (problem) return errorResult(problem);
+      }
+
+      // Validate, size, then decode — the order matters, see
+      // support/inline-upload.ts.
+      let uploadContent: Buffer | undefined;
+      if (hasUpload) {
+        const read = readInlineUpload(file_base64!);
+        if (!read.ok) return errorResult(read.error);
+        uploadContent = read.upload.content;
+      }
+
       const importFields: Record<string, unknown> = {
         sheet_license_key,
         ...(file_sheet_name !== undefined && { file_sheet_name }),
@@ -104,7 +136,7 @@ export function registerSubmitFile(server: McpServer): void {
               kind: "upload",
               import: importFields,
               fileName: file_name!,
-              fileContent: Buffer.from(file_base64!, "base64"),
+              fileContent: uploadContent!,
             });
 
         return {

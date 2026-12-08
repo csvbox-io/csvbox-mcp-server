@@ -16,6 +16,7 @@ import { VERSION } from "../version.js";
 import { connectHarness } from "./support/mcp-harness.js";
 import { createHttpStub } from "./support/http-stub.js";
 import { withCleanEnv } from "./support/env.js";
+import { baseSheet } from "./support/fixtures.js";
 import { SHEET_SYSTEM_PROMPT } from "../prompts/sheet-system-prompt.js";
 import { FUNCTIONS_SYSTEM_PROMPT } from "../prompts/functions-system-prompt.js";
 import { RECOVERY_WORKFLOW } from "../prompts/recover-widget-import.js";
@@ -107,6 +108,135 @@ const READ_ONLY_TOOLS = [
   "get_account_usage",
 ];
 
+/**
+ * The capability annotations every tool must advertise.
+ *
+ * Exhaustive on purpose. A client that gates consent on these hints falls back
+ * to the protocol defaults for a tool that declares none — and those defaults
+ * are `destructiveHint: true`, `openWorldHint: true`, which describes
+ * `validate_schema` (pure local computation) exactly as badly as it describes
+ * `submit_file`. Declaring them is how the two become distinguishable.
+ *
+ * `openWorldHint: false` on the two local tools is the one entry no other test
+ * could infer: it is the only signal that the tool reaches nothing at all.
+ */
+const TOOL_ANNOTATIONS: Record<
+  string,
+  {
+    readOnlyHint: boolean;
+    idempotentHint: boolean;
+    destructiveHint: boolean;
+    openWorldHint: boolean;
+  }
+> = {
+  // Pure local computation — no network of any kind.
+  validate_schema: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: false,
+  },
+  generate_import_code: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: false,
+  },
+  // Calls an LLM: reaches outside, writes nothing, and the same prompt can
+  // return a different sheet twice.
+  generate_sheet_json: {
+    readOnlyHint: true,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  generate_sheet_functions: {
+    readOnlyHint: true,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  // Creates a new sheet each call; destroys nothing.
+  create_sheet: {
+    readOnlyHint: false,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  create_importer_from_prompt: {
+    readOnlyHint: false,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  // Overwrite prior sheet state that nothing in this server can recover —
+  // there is no delete_sheet and no history endpoint — so both are
+  // destructive, and sending the same body twice lands on the same state.
+  update_sheet: {
+    readOnlyHint: false,
+    idempotentHint: true,
+    destructiveHint: true,
+    openWorldHint: true,
+  },
+  patch_sheet: {
+    readOnlyHint: false,
+    idempotentHint: true,
+    destructiveHint: true,
+    openWorldHint: true,
+  },
+  // Creates an import; destroys nothing. Two submissions are two imports.
+  submit_file: {
+    readOnlyHint: false,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  // Import reads — already declared on this branch, pinned here so the whole
+  // surface lives in one table.
+  list_imports: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  get_import: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  list_import_chunks: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  list_import_errors: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  get_account_usage: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  retry_import: {
+    readOnlyHint: false,
+    idempotentHint: false,
+    destructiveHint: false,
+    openWorldHint: true,
+  },
+  cancel_import: {
+    readOnlyHint: false,
+    idempotentHint: true,
+    destructiveHint: true,
+    openWorldHint: true,
+  },
+};
+
 // --- 4.1 / 4.2 Inventory --------------------------------------------------
 
 test("the server advertises exactly the sixteen documented tools", async (t) => {
@@ -166,6 +296,111 @@ test("every tool carries a description and a usable input schema", async (t) => 
 });
 
 // --- 4.3b Read-only annotations -------------------------------------------
+
+test("every tool declares its capability annotations", async (t) => {
+  const h = await connectHarness();
+  t.after(() => h.close());
+
+  const { tools } = await h.client.listTools();
+
+  // Driven off the server's own inventory, never a hard-coded name list, so a
+  // tool added later is swept in automatically and fails here until its
+  // annotations are both declared and recorded in TOOL_ANNOTATIONS.
+  for (const tool of tools) {
+    const annotations = tool.annotations;
+    assert.ok(annotations, `${tool.name} carries no annotations at all`);
+
+    const expected = TOOL_ANNOTATIONS[tool.name];
+    assert.ok(expected, `${tool.name} is not covered by TOOL_ANNOTATIONS`);
+
+    for (const hint of [
+      "readOnlyHint",
+      "idempotentHint",
+      "destructiveHint",
+      "openWorldHint",
+    ] as const) {
+      assert.equal(
+        annotations[hint],
+        expected[hint],
+        `${tool.name}.${hint} is ${annotations[hint]}, expected ${expected[hint]}`
+      );
+    }
+  }
+
+  assert.equal(
+    tools.length,
+    Object.keys(TOOL_ANNOTATIONS).length,
+    "TOOL_ANNOTATIONS covers a different number of tools than the server registers"
+  );
+});
+
+test("the two purely local tools are the only ones advertised as closed-world", async (t) => {
+  const h = await connectHarness();
+  t.after(() => h.close());
+
+  const { tools } = await h.client.listTools();
+  const closedWorld = tools
+    .filter((tool) => tool.annotations?.openWorldHint === false)
+    .map((tool) => tool.name)
+    .sort();
+
+  // This is the claim a client acts on when deciding whether a tool can reach
+  // anything, so the set is pinned exactly rather than spot-checked: a
+  // network-calling tool that drifted into it would be advertised as inert.
+  assert.deepEqual(closedWorld, ["generate_import_code", "validate_schema"]);
+});
+
+test("a tool claiming to be read-only issues no request when called", async (t) => {
+  const stub = createHttpStub();
+  stub.install();
+  const h = await connectHarness();
+  t.after(async () => {
+    await h.close();
+    stub.restore();
+  });
+
+  // The annotation is a promise about behavior, so it is checked against
+  // behavior and not only read back off the inventory. Read-only here means
+  // "changes nothing", which for these tools means no POST, PUT or PATCH —
+  // a GET is a read and is expected.
+  const readOnlyArgs: Record<string, Record<string, unknown>> = {
+    validate_schema: { sheet: baseSheet },
+    generate_import_code: { framework: "react" },
+    generate_sheet_json: { prompt: "a sheet" },
+    generate_sheet_functions: { prompt: "a function" },
+    list_imports: {},
+    get_import: { slug: "imp_1" },
+    list_import_chunks: { slug: "imp_1" },
+    list_import_errors: { slug: "imp_1" },
+    get_account_usage: {},
+  };
+
+  const { tools } = await h.client.listTools();
+  const readOnly = tools.filter((tool) => tool.annotations?.readOnlyHint === true);
+  assert.ok(readOnly.length > 0, "no tool advertises itself as read-only");
+
+  for (const tool of readOnly) {
+    const args = readOnlyArgs[tool.name];
+    assert.ok(args, `${tool.name} claims readOnlyHint but has no args here`);
+
+    stub.script({ kind: "response", status: 200, data: {} });
+    await withCleanEnv(
+      { CSVBOX_API_KEY: "key-abc", CSVBOX_API_SECRET: "secret-xyz" },
+      () => h.client.callTool({ name: tool.name, arguments: args })
+    );
+
+    const writes = stub.requests.filter((request) =>
+      ["post", "put", "patch", "delete"].includes(
+        (request.method ?? "get").toLowerCase()
+      )
+    );
+    assert.deepEqual(
+      writes.map((request) => `${request.method} ${request.url}`),
+      [],
+      `${tool.name} claims readOnlyHint but issued a write request`
+    );
+  }
+});
 
 test("the import-read tools advertise themselves as read-only", async (t) => {
   const h = await connectHarness();

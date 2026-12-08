@@ -90,16 +90,43 @@ test.describe('submit_file tool — mock-backed submission', () => {
     expectMcpIdentification(requests[0]);
   });
 
-  test('malformed base64 does not crash the tool locally; it still reaches the mock', async ({ page }) => {
-    await queueCsvboxResponse(page, { status: 200, body: { ok: true } });
-
+  /**
+   * CHANGED BEHAVIOR, deliberately. This test previously asserted that
+   * malformed base64 "still reaches the mock" — that was the lenient
+   * `Buffer.from(x, "base64")` decode, which cannot fail and silently drops
+   * every character outside the alphabet. The consequence was not a tolerated
+   * typo, it was a corrupt file submitted as a successful import.
+   *
+   * It is now refused at the tool boundary, and the assertion is inverted: no
+   * request is made at all.
+   */
+  test('malformed base64 is refused at the boundary and never reaches the mock', async ({
+    page,
+  }) => {
     await fillField(page, 'sheet_license_key', 'lic-1');
     await fillField(page, 'file_base64', 'not-!!valid-base64-@@@');
     await fillField(page, 'file_name', 'data.csv');
     await executeTool(page);
-    await readResult(page);
+    const result = await readResult(page);
 
-    const requests = await getCsvboxRequests(page);
-    expect(requests.length).toBe(1);
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/not valid base64/);
+    expect(await getCsvboxRequests(page)).toEqual([]);
+  });
+
+  test('a public_file_url with a non-http scheme is refused and never reaches the mock', async ({
+    page,
+  }) => {
+    // The relay this closes: CSVBox fetches this URL server-side, so an
+    // unvalidated value made this server a way to aim that fetcher at
+    // whatever the caller named.
+    await fillField(page, 'sheet_license_key', 'lic-1');
+    await fillField(page, 'public_file_url', 'file:///etc/passwd');
+    await executeTool(page);
+    const result = await readResult(page);
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toMatch(/only http and https are accepted/);
+    expect(await getCsvboxRequests(page)).toEqual([]);
   });
 });

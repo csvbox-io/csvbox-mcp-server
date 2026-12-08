@@ -19,6 +19,15 @@ export function registerGenerateSheetJson(server: McpServer): void {
       description:
         "Generate a COMPLETE CSVBox sheet (title, sheet_columns, destinations, webhooks, security_settings, steps) from a natural-language prompt using a configured LLM. Does NOT call the CSVBox API. Returns { sheet, source, validation }. Requires ANTHROPIC_API_KEY or OPENAI_API_KEY; without one it returns an error pointing to the create_csvbox_sheet MCP prompt. Input: { prompt }.",
       inputSchema: inputShape,
+      annotations: {
+        // Returns a sheet for the caller to review; creates nothing.
+        readOnlyHint: true,
+        // An LLM can answer the same prompt differently twice.
+        idempotentHint: false,
+        destructiveHint: false,
+        // Calls an LLM provider, so it does reach outside this process.
+        openWorldHint: true,
+      },
     },
     async ({ prompt }) => {
       try {

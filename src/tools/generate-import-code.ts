@@ -263,6 +263,14 @@ export function registerGenerateImportCode(server: McpServer): void {
       description:
         "Generate complete CSVBox importer integration code for a framework (vanilla-js, react, vuejs2 [Vue 2], vuejs3 [Vue 3], angular [Angular 8-13], angular2 [Angular 14+]). Input: { framework }. Replace the license key placeholder with your sheet's license key.",
       inputSchema: inputShape,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        // Template substitution only — the snippets are in this repo, so the
+        // tool reaches nothing. Same reasoning as validate_schema.
+        openWorldHint: false,
+      },
     },
     async ({ framework }) => {
       try {

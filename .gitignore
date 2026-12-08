@@ -64,6 +64,17 @@ e2e-real/
 test-results-real/
 playwright-report-real/
 
+# Testing — the live-backend integration leg's generated artifacts.
+#
+# Only the artifacts. Unlike `e2e-real/`, the config and specs themselves ARE
+# tracked: that suite is excluded because it makes billed calls against
+# production with whatever happens to be in `.env`, whereas this one cannot run
+# without explicitly-named CSVBOX_INTEGRATION_* variables and refuses to fall
+# back to the ambient ones — so there is nothing dangerous about shipping it,
+# and it carries the contract between this server and a real backend.
+test-results-integration/
+playwright-report-integration/
+
 # Secrets / credentials
 *.pem
 *.key

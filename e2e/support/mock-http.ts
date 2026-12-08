@@ -34,6 +34,23 @@ function send(res: http.ServerResponse, status: number, body: unknown): void {
   res.end(text);
 }
 
+export interface MockServerOptions {
+  /**
+   * Whether this mock serves the request at all.
+   *
+   * Load-bearing, not cosmetic: the queue is shifted for every business
+   * request, so without this check a request to an endpoint the mock does not
+   * serve would consume the response a test queued for the request it
+   * actually cares about — and the real assertion would then fail several
+   * lines later with "no mock response queued", pointing at the wrong call.
+   * When this returns false the request is recorded, answered 404, and the
+   * queue is left exactly as it was.
+   *
+   * Omitted means "serve everything", which is how the LLM mock behaves.
+   */
+  routed?: (req: http.IncomingMessage, path: string) => boolean;
+}
+
 /**
  * A minimal admin-capable mock HTTP server. Business routes are handled by
  * `onRequest`, which receives the shifted-off next queued response (or
@@ -47,7 +64,8 @@ export function createMockServer(
     bodyText: string,
     queued: QueuedResponse | undefined,
     res: http.ServerResponse
-  ) => void
+  ) => void,
+  options: MockServerOptions = {}
 ): MockServerHandle {
   const requests: CapturedRequest[] = [];
   const queue: QueuedResponse[] = [];
@@ -90,6 +108,16 @@ export function createMockServer(
       headers: req.headers,
       bodyText,
     });
+
+    // Routing is decided BEFORE the queue is touched — see MockServerOptions.
+    if (options.routed) {
+      const cut = url.search(/[?#]/);
+      const path = cut === -1 ? url : url.slice(0, cut);
+      if (!options.routed(req, path)) {
+        send(res, 404, { error: `no mock route for ${method} ${path}` });
+        return;
+      }
+    }
 
     const queued = queue.shift();
     onRequest(req, bodyText, queued, res);

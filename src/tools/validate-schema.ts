@@ -530,6 +530,15 @@ export function registerValidateSchema(server: McpServer): void {
       description:
         "Validate a CSVBox sheet schema locally (no API call). Requires a non-empty title; sheet_columns is optional (absent passes, empty yields a warning). When columns are present, checks for missing column_name/display_label/type, unsupported types, duplicate names, duplicate positions, and invalid dependent column references. Also checks virtual_columns, validation_functions, and data_transforms: per-sheet caps, duplicate and colliding names, missing or oversized js_code, scope/run_at enums, column references against sheet_columns, and dependency URLs (https, allowed CDN hosts, .js/.mjs, integrity digest). Pass mode ('create' | 'put' | 'patch', default 'create') so empty-array and _delete rules match the verb you are about to use. Returns { valid, errors, warnings }.",
       inputSchema: inputShape,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        // Validation is arithmetic on the argument: no CSVBox call, no LLM
+        // call, no file system. This is the only hint that says so, and
+        // without it the protocol default advertises this tool as destructive.
+        openWorldHint: false,
+      },
     },
     async ({ sheet, mode }) => {
       try {

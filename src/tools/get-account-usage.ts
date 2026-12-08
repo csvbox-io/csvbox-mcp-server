@@ -22,6 +22,8 @@ export function registerGetAccountUsage(server: McpServer): void {
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
+        // See the note in list-imports.ts.
+        destructiveHint: false,
         openWorldHint: true,
       },
     },

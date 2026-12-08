@@ -20,6 +20,16 @@ export function registerCreateImporterFromPrompt(server: McpServer): void {
       description:
         "Generate a COMPLETE CSVBox sheet from a natural-language prompt via a configured LLM, validate it locally, then create it via POST /1.1/sheet. Returns { generated_schema, source, validation, api_response }. Aborts (no API call) if no LLM provider is configured or if validation fails. Requires ANTHROPIC_API_KEY or OPENAI_API_KEY plus CSVBox credentials.",
       inputSchema: inputShape,
+      annotations: {
+        // Generates and then creates, so it is a write on the CSVBox side.
+        readOnlyHint: false,
+        // Each call generates afresh and creates another sheet.
+        idempotentHint: false,
+        // Creating destroys nothing, same as create_sheet.
+        destructiveHint: false,
+        // Reaches both an LLM provider and CSVBox.
+        openWorldHint: true,
+      },
     },
     async ({ prompt }) => {
       try {
