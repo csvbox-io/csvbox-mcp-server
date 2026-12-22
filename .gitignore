@@ -58,8 +58,21 @@ test-results/
 playwright-report/
 .playwright-mcp/
 
-# Testing — real-suite config/specs + its own generated artifacts
-playwright.real.config.ts
+# Testing — real-suite specs + its own generated artifacts.
+#
+# `playwright.real.config.ts` is NO LONGER ignored. It was excluded because the
+# suite made billed calls against production with whatever happened to be in
+# `.env` — the mitigation for that hazard was keeping the config out of the
+# repository entirely. The config now forwards CSVBOX_API_BASE_URL to the
+# spawned server, so the suite can be aimed at a disposable backend, and it
+# refuses to start against api/app/mcp.csvbox.io unless
+# CSVBOX_REAL_ALLOW_PRODUCTION=1 is set for that run. A reviewable config that
+# refuses production by default beats an unreviewable one with no guard, so it
+# is tracked and the guard travels with it.
+#
+# `e2e-real/` stays ignored: the specs themselves still create sheets that
+# cannot be deleted and bill a real LLM completion wherever the backend points,
+# because ANTHROPIC_BASE_URL / OPENAI_BASE_URL are not forwarded.
 e2e-real/
 test-results-real/
 playwright-report-real/

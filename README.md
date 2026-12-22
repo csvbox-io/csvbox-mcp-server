@@ -620,6 +620,66 @@ at run time and skip with a specific reason when a required state is absent
 (no retryable import, no second account), so the output always says which
 properties were actually checked.
 
+#### Real integration smoke test
+
+```bash
+npm run test:e2e:real
+```
+
+**Read this section before running it.** This leg is not hermetic, not wired into
+`test:e2e`, and not run by any CI config here. It drives the built server through
+MCP Inspector against a real CSVBox backend and a real LLM provider, and it has
+two costs that cannot be undone:
+
+- **Every sheet it creates is permanent.** There is no `delete_sheet` capability
+  in this codebase or, as far as this repo's docs show, in the CSVBox API. Each
+  run creates sheets via `create_sheet` and `create_importer_from_prompt`, and
+  cleanup is manual, in the CSVBox dashboard, forever. Every title it creates is
+  prefixed with a run-scoped `[AUTOTEST] <timestamp>` marker for exactly that
+  reason — so a run's sheets stay identifiable afterwards.
+- **It bills a real LLM completion.** `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL`
+  are deliberately *not* forwarded to the spawned server, so pointing the suite
+  at a local backend does not make the LLM call local. The completion is billed
+  on whichever provider key is configured, every run.
+
+`CSVBOX_API_BASE_URL` *is* forwarded, so the suite can be aimed at a disposable
+backend. A production target requires an explicit opt-in: the config refuses to
+start against `api.csvbox.io`, `app.csvbox.io` or `mcp.csvbox.io` unless
+`CSVBOX_REAL_ALLOW_PRODUCTION=1` is set for that run. That list is a denylist, so
+an unlisted production host is not caught — the refusal message prints the host it
+actually resolved rather than only the rule it applied.
+
+| Variable | |
+| --- | --- |
+| `CSVBOX_API_KEY` / `CSVBOX_API_SECRET` | required; the config refuses to start without both |
+| `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` | required — one of them. Determines the provider when `LLM_PROVIDER` is unset |
+| `CSVBOX_API_BASE_URL` | the backend to write to. Unset falls back to `https://api.csvbox.io`, which then needs the opt-in below |
+| `CSVBOX_REAL_ALLOW_PRODUCTION=1` | required to run against a known production host, deliberately |
+| `CSVBOX_TEST_SHEET_LICENSE_KEY` | the fixed sheet the multi-extension `submit_file` specs upload to — see below |
+| `CSVBOX_CA_CERT_FILE` | needed for a locally-issued certificate. Not passed via `-e`; it reaches the spawned server because Inspector starts it in this directory and `dotenv/config` reads this repo's `.env` |
+
+Unlike the integration leg above, this one reads the ordinary `CSVBOX_API_*`
+variables — so **a stray `CSVBOX_API_KEY` already exported in your environment
+silently wins over the one in `.env`**, because `dotenv` never overrides a
+variable that is already set. Pair that with a `CSVBOX_API_SECRET` that *does*
+come from `.env` and every call fails with `401 Invalid API key or access token`,
+which looks nothing like its cause. `env | grep CSVBOX` before blaming the server.
+
+`CSVBOX_TEST_SHEET_LICENSE_KEY` names a **pre-existing** sheet, deliberately not
+one the run creates: generating ~10,000-row spreadsheet fixtures against a fresh
+sheet every run would multiply permanent sheets for no benefit. That sheet
+accumulates rows across runs and, again, cannot be deleted. It needs a single
+`name` column to receive the fixtures meaningfully. Unset, it falls back to a
+literal default key that only exists in the account this suite was authored
+against — against any other backend or account the three tabular specs fail with
+`404 "Sheet not found."`, so set it to one of your own sheets. Sheet license keys
+are designed to be embedded in public frontend code (CSVBox's own widget snippets
+put them straight into browser-side `<script>` tags), so this one is not treated
+as a secret the way `CSVBOX_API_KEY` / `CSVBOX_API_SECRET` are.
+
+The specs themselves live in `e2e-real/`, which is gitignored; only
+`playwright.real.config.ts` and its guards are tracked.
+
 ### Embedding the server
 
 `createServer()` is exported from the entry module. It registers every tool and
