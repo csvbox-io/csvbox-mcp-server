@@ -96,3 +96,7 @@ secrets.json
 
 # MCP publisher CLI binary
 mcp-publisher.exe
+# Real-suite cleanup manifest: which sheets each run created, so teardown can remove exactly
+# those. Kept at the repo root rather than under test-results-real/, which Playwright empties at
+# the start of every run.
+.real-suite-created-sheets.json

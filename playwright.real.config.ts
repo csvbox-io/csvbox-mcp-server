@@ -108,6 +108,12 @@ export default defineConfig({
   timeout: 120_000,
   reporter: [['html', { outputFolder: 'playwright-report-real' }]],
   outputDir: 'test-results-real',
+  // Reports the sheets this run created and, when CSVBOX_REAL_CLEANUP=1 is set with
+  // CSVBOX_REAL_CLEANUP_DB_*, soft-deletes them. Off by default: removal has to go through the
+  // database (there is no delete_sheet in this server or in the CSVBox API, and the only delete
+  // routes are admin/session-authenticated), and deleting rows must never be a side effect of
+  // running tests. See e2e-real/support/global-teardown.ts.
+  globalTeardown: './e2e-real/support/global-teardown.ts',
   use: {
     baseURL: REAL_INSPECTOR_URL,
     trace: 'retain-on-failure',
